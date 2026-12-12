@@ -77,7 +77,10 @@ export class ScanRunner {
       if (this.stopped) break;
       if (!(this.hooks.isDeviceOk?.() ?? true)) {
         const cont = this.hooks.onProblem ? await this.hooks.onProblem(t('scan.devProblem')) : false;
-        if (!cont) break;
+        if (!cont || this.stopped) {
+          this.stopped = true;
+          break;
+        }
       }
       const sweptVal = sweep[i];
       const applyVoltage = kind === 'voltage' ? sweptVal : fixed;

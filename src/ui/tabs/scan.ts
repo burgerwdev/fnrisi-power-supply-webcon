@@ -1,6 +1,7 @@
 // Scan tab UI: voltage/current sweep wizard with live VI plot and CSV export.
 import type { DeviceController } from '../../device/controller';
 import { t } from '../../i18n';
+import { checkCurrent, checkVoltage, joinChecks } from '../../scripting/validators';
 import { measureAverage, ScanRunner, type ScanPoint } from '../../sequence/scanner';
 import { h, on, q } from '../../ui/dom';
 import { confirmDialog } from '../../ui/confirm';
@@ -81,7 +82,14 @@ export function initScanTab(root: HTMLElement, device: DeviceController): void {
     viLin?.setKind(kind);
     viLog?.setKind(kind);
   }
-  kindSel.addEventListener('change', relabel);
+  kindSel.addEventListener('change', () => {
+    relabel();
+    lastPoints = [];
+    setRunning(false);
+    renderTable([]);
+    updateViCharts();
+    status.textContent = t('scan.idle');
+  });
   relabel();
 
   function renderTable(points: ScanPoint[]): void {
@@ -107,7 +115,8 @@ export function initScanTab(root: HTMLElement, device: DeviceController): void {
     run.disabled = running;
     stop.disabled = !running;
     exportCsv.disabled = running || lastPoints.length === 0;
-    kindSel.disabled = running;
+    for (const field of [kindSel, startIn, stopIn, stepIn, fixedIn, settleIn, clear, recSel]) field.disabled = running;
+    recLoad.disabled = recDel.disabled = running || !records.length;
   }
 
   on(run, 'click', async () => {
@@ -123,14 +132,22 @@ export function initScanTab(root: HTMLElement, device: DeviceController): void {
     const stopVal = Number(stopIn.value);
     const step = Number(stepIn.value);
     const fixed = Number(fixedIn.value);
-    if (![start, stopVal, step, fixed].every(Number.isFinite)) {
+    const settleMs = settleIn.valueAsNumber;
+    const ctx = { ...device.getState().limits, connected: device.isOpen() };
+    const sweepCheck = kind === 'voltage' ? checkVoltage : checkCurrent;
+    const fixedCheck = kind === 'voltage' ? checkCurrent : checkVoltage;
+    const checks = [...sweepCheck(start, ctx), ...sweepCheck(stopVal, ctx), ...fixedCheck(fixed, ctx)];
+    const errors = checks.filter(c => c.level === 'error');
+    if (!ctx.connected || errors.length || !(step > 0) || !(settleMs >= 0) ||
+      [startIn, stopIn, stepIn, fixedIn, settleIn].some(field => !Number.isFinite(field.valueAsNumber))) {
+      status.textContent = !ctx.connected ? t('validate.connectFirst') : errors.length ? joinChecks(errors) : t('scan.rangeInvalid');
       uiGate.endAuto(activeTok);
       activeTok = null;
       return;
     }
     const ok = await confirmDialog({
       title: kind === 'voltage' ? t('scan.confirmVstart') : t('scan.confirmAstart'),
-      body: t('scan.confirmBody'),
+      body: [t('scan.confirmBody'), joinChecks(checks)].filter(Boolean).join('\n'),
       detail:
         kind === 'voltage'
           ? `${t('scan.axisV')}: ${start} → ${stopVal},${t('scan.step')} ${step};${t('scan.fixedCurr')}=${fixed};${t('scan.settle')} ${settleIn.value}ms`
@@ -138,17 +155,21 @@ export function initScanTab(root: HTMLElement, device: DeviceController): void {
       okText: t('scan.confirmOk'),
       danger: true,
     });
-    if (!ok || !device.isOpen()) {
+    if (!ok || uiGate.isStopRequested() || !device.isOpen()) {
       uiGate.endAuto(activeTok);
       activeTok = null;
       return;
     }
-    await device.setOutput(true).catch(() => undefined);
+    let interrupted = true;
+    let closed = false;
+    let failure = '';
     lastPoints = [];
+    renderTable([]);
+    updateViCharts();
     setRunning(true);
     const points: ScanPoint[] = [];
     runner = new ScanRunner(
-      { kind, start, stop: stopVal, step, fixed, settleMs: Math.max(0, Number(settleIn.value) || 0), measureMs: 900 },
+      { kind, start, stop: stopVal, step, fixed, settleMs, measureMs: 900 },
       {
         apply: async (v, a) => {
           await device.setVoltage(v);
@@ -166,46 +187,52 @@ export function initScanTab(root: HTMLElement, device: DeviceController): void {
           renderTable(points);
           viLin!.setData(points);
           viLog!.setData(points);
-          exportCsv.disabled = false;
+
           status.textContent = `${t('scan.running')} ${d}/${total} · ${points.length}${t('scan.pointsSuffix')}`;
         },
         onProblem: async (msg) => {
           const c = await confirmDialog({ title: t('scan.devIssue.title'), body: msg, okText: t('scan.devIssue.ok'), danger: true });
           return c;
         },
-        onFinished: (_pts, interrupted) => {
-          if (activeTok !== null) {
-            uiGate.endAuto(activeTok);
-            activeTok = null;
-          }
-          lastPoints = points;
-          setRunning(false);
-          runner = null;
-          renderTable(points);
-          updateViCharts();
-          status.textContent = `${interrupted ? t('scan.stopped') : t('scan.done')} · ${points.length}${t('scan.pointsSuffix')}${t('scan.outClosed')}`;
-          void device.setOutput(false).catch(() => undefined);
-          const rec: ScanRecord = {
-            id: `s${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-            createdAt: Date.now(),
-            kind,
-            start,
-            stop: stopVal,
-            step,
-            fixed,
-            settleMs: Math.max(0, Number(settleIn.value) || 0),
-            points: [...points],
-            interrupted,
-          };
-          void saveScanRecord(rec).then(() => {
-            records = [...records, rec];
-            selectedRecordId = rec.id;
-            refreshRecList();
-          });
-        },
+        onFinished: (_, stopped) => { interrupted = stopped; },
       },
     );
-    void runner.run();
+    try {
+      await device.setOutput(true);
+      if (!uiGate.isStopRequested()) await runner.run();
+    } catch (e) {
+      failure = String(e);
+    } finally {
+      try {
+        await device.setOutput(false);
+        closed = true;
+      } catch (e) {
+        failure = String(e);
+      }
+      runner = null;
+      uiGate.endAuto(tok);
+      activeTok = null;
+      lastPoints = points;
+      setRunning(false);
+    }
+    renderTable(points);
+    updateViCharts();
+    const result = interrupted ? t('scan.stopped') : t('scan.done');
+    status.textContent = result + ' · ' + points.length + t('scan.pointsSuffix') +
+      (closed ? t('scan.outClosed') : t('scan.closeFailed')) + (failure ? ' · ' + failure : '');
+    if (!points.length) return;
+    const rec: ScanRecord = {
+      id: 's' + Date.now() + '-' + Math.random().toString(36).slice(2, 7),
+      createdAt: Date.now(), kind, start, stop: stopVal, step, fixed, settleMs, points, interrupted,
+    };
+    try {
+      await saveScanRecord(rec);
+      records.unshift(rec);
+      if (lastPoints === points) selectedRecordId = rec.id;
+      refreshRecList();
+    } catch (e) {
+      if (lastPoints === points) status.textContent += ' · ' + t('script.saveFail').replace('{e}', String(e));
+    }
   });
 
   on(stop, 'click', () => {
@@ -246,7 +273,6 @@ export function initScanTab(root: HTMLElement, device: DeviceController): void {
   const chart = new TelemetryChart(q('#sc-canvas', root) as HTMLCanvasElement, ['vout', 'iout', 'pout'], { windowMs: 90_000 });
   chart.setPrimary('vout');
   device.on('telemetry', (st) => chart.push(st));
-  device.on('state', (st) => chart.push(st));
   viLin = new ViChart(q('#vi-lin', root) as HTMLCanvasElement, { logY: false, showPower: false, kind: kindSel.value as 'voltage' | 'current' });
   viLog = new ViChart(q('#vi-log', root) as HTMLCanvasElement, { logY: true, showPower: false, kind: kindSel.value as 'voltage' | 'current' });
 
@@ -267,8 +293,7 @@ export function initScanTab(root: HTMLElement, device: DeviceController): void {
       recSel.append(h('option', { value: r.id }, recLabel(r)));
     }
     const any = records.length > 0;
-    recLoad.disabled = !any;
-    recDel.disabled = !any;
+    recLoad.disabled = recDel.disabled = !any || activeTok !== null;
     if (!any) selectedRecordId = null;
     else if (!records.some((r) => r.id === selectedRecordId)) selectedRecordId = records[0].id;
     recSel.value = selectedRecordId ?? '';
@@ -280,6 +305,13 @@ export function initScanTab(root: HTMLElement, device: DeviceController): void {
   function viewRecord(id: string): void {
     const r = records.find((x) => x.id === id);
     if (!r) return;
+    kindSel.value = r.kind;
+    startIn.value = String(r.start);
+    stopIn.value = String(r.stop);
+    stepIn.value = String(r.step);
+    fixedIn.value = String(r.fixed);
+    settleIn.value = String(r.settleMs);
+    relabel();
     lastPoints = [...r.points];
     selectedRecordId = id;
     setRunning(false);
@@ -303,12 +335,14 @@ export function initScanTab(root: HTMLElement, device: DeviceController): void {
     await deleteScanRecord(id);
     await loadRecords();
     lastPoints = [];
+    setRunning(false);
     renderTable([]);
     updateViCharts();
     status.textContent = t('scan.idle');
   });
   on(clear, 'click', () => {
     lastPoints = [];
+    setRunning(false);
     renderTable([]);
     updateViCharts();
     status.textContent = t('scan.idle');

@@ -1,5 +1,3 @@
-// Scripting tab: tiny DPS-150 DSL (see src/scripting/dsl.ts) — editor, syntax check,
-// run/stop with pre-confirm, samples, help, save (localStorage) / import / export.
 import { t } from '../../i18n';
 import type { Dps150Api } from '../../api/facade';
 import { DSL_HELP, DSL_SAMPLES, executeDsl, parseDsl, validateDsl } from '../../scripting/dsl';
@@ -8,34 +6,28 @@ import { uiGate } from '../../app/activity';
 import { h, on } from '../../ui/dom';
 import { confirmDialog } from '../../ui/confirm';
 import { download } from '../../storage/export';
-import { deleteScript, listScripts, listOutputs, saveScript, appendOutput, type ScriptMeta, type ScriptOutputRec } from '../../storage/scriptdata';
+import { listOutputs, appendOutputs } from '../../storage/scriptdata';
+import { scriptLibrary } from './scriptLibrary';
 
 const DEFAULT_SCRIPT = t('script.default');
 
 export function initScriptTab(root: HTMLElement, getApi: () => Dps150Api | null): void {
   root.textContent = '';
-  root.append(h('h2', {}, t('page.script')));
-  const output = h('div', { class: 'log', style: 'height:110px;margin-top:6px;resize:vertical;overflow:auto' }, t('script.output'));
-  const dataOut = h('div', { class: 'log dsldata', style: 'height:120px;margin-top:6px;resize:vertical;overflow:auto' }, t('script.dataOutput'));
+  const output = h('div', { class: 'log', role: 'log' });
+  const dataOut = h('div', { class: 'log dsldata' });
   const exportData = h('button', { id: 'dsl-exportdata', disabled: true }, t('script.exportData'));
   const clearData = h('button', { id: 'dsl-cleardata' }, t('script.clearData'));
   const histBtn = h('button', { id: 'dsl-hist' }, t('script.history'));
-  const ta = h('textarea', {
-    spellcheck: 'false',
-    style: 'width:100%;height:250px;resize:vertical;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12.5px;background:var(--input-bg);color:var(--text);border:1px solid var(--input-border);border-radius:4px;padding:8px;line-height:1.5',
-  }) as HTMLTextAreaElement;
+  const ta = h('textarea', { class: 'dsl-code', spellcheck: 'false', 'aria-label': t('page.script') });
   ta.value = DEFAULT_SCRIPT;
 
   const runBtn = h('button', { class: 'primary', id: 'dsl-run' }, t('script.run'));
   const stopBtn = h('button', { id: 'dsl-stop', disabled: true }, t('script.stop'));
   const chkBtn = h('button', { id: 'dsl-check' }, t('script.check'));
-  const saveBtn = h('button', { id: 'dsl-save' }, t('script.save'));
   const expBtn = h('button', { id: 'dsl-export' }, t('script.export'));
   const impBtn = h('button', { id: 'dsl-import' }, t('script.import'));
-  const sampleSel = h('select', { title: t('script.loadSample') }, h('option', { value: '' }, t('script.sampleOption')));
+  const sampleSel = h('select', { id: 'dsl-sample', title: t('script.loadSample') }, h('option', { value: '' }, t('script.sampleOption')));
   for (const s of DSL_SAMPLES) sampleSel.append(h('option', { value: s.name }, s.name));
-  const listEl = h('div', { style: 'margin-top:6px' });
-  // Help: the right toggle button opens a draggable/resizable/closable floating layer (similar to Debug)
   const helpBtn = h('button', { id: 'dsl-help', class: 'chip-like' }, t('script.helpBtn'));
   const helpWin = h('div', { class: 'dsl-help floating', hidden: '' },
     h('div', { class: 'dsl-help-head' },
@@ -76,19 +68,32 @@ export function initScriptTab(root: HTMLElement, getApi: () => Dps150Api | null)
     window.addEventListener('pointerup', up);
   });
 
-  root.append(
-    h('div', { class: 'row' }, sampleSel, runBtn, stopBtn, chkBtn, saveBtn, expBtn, impBtn, h('span', { class: 'spacer' }), helpBtn),
-    ta,
-    output,
-    h('div', { class: 'row' }, exportData, clearData, histBtn, h('span', { class: 'dsldata-label' }, t('script.dataOutputTitle'))),
-    dataOut,
-    h('div', { style: 'margin-top:8px' }, h('span', { style: 'font-size:13px;color:var(--label)' }, t('script.saved')), listEl),
-  );
-
   let dataLines: string[] = [];
-  let currentScriptId: string | null = null;
-  let currentScriptName: string | null = null;
-  let runId = '';
+  function clearOutput() {
+    dataLines = [];
+    dataOut.replaceChildren();
+    exportData.disabled = true;
+    clearData.disabled = true;
+  }
+  const library = scriptLibrary(ta, () => {
+    clearOutput();
+    output.replaceChildren();
+  });
+  const workspace = h('div', { class: 'dsl-work' }, library.header, library.error,
+    h('div', { class: 'row' }, runBtn, stopBtn, chkBtn, h('span', { class: 'spacer' }), sampleSel, impBtn, expBtn, helpBtn),
+    ta,
+    h('div', { class: 'dsl-results' },
+      h('section', {}, h('div', { class: 'row' }, h('h2', {}, t('script.log'))), output),
+      h('section', {}, h('div', { class: 'row' }, h('h2', {}, t('script.dataOutput')), h('span', { class: 'spacer' }), exportData, clearData, histBtn), dataOut)));
+  root.append(h('div', { class: 'dsl-layout' }, library.sidebar, workspace));
+  clearOutput();
+  function lock(locked: boolean) {
+    library.setRunning(locked);
+    impBtn.disabled = sampleSel.disabled = runBtn.disabled = histBtn.disabled = locked;
+  }
+  lock(true);
+  void library.init().then(() => lock(false));
+
   function log(msg: string): void {
     const line = h('div', {}, `[${new Date().toLocaleTimeString()}] ${msg}`);
     output.append(line);
@@ -100,18 +105,31 @@ export function initScriptTab(root: HTMLElement, getApi: () => Dps150Api | null)
     const line = h('div', {}, msg);
     dataOut.append(line);
     dataOut.scrollTop = dataOut.scrollHeight;
-    exportData.disabled = false;
+    clearData.disabled = exportData.disabled = false;
   }
 
   on(sampleSel, 'change', () => {
     const s = DSL_SAMPLES.find((x) => x.name === sampleSel.value);
-    if (s) ta.value = s.code;
+    sampleSel.value = '';
+    if (s) void library.open(s.code, s.name);
   });
 
-  on(chkBtn, 'click', () => {
+  function checkSyntax() {
     const { lines, errors } = parseDsl(ta.value);
-    if (errors.length) log(`${t('script.syntaxErr').replace('{n}', String(errors.length))}\n` + errors.map((e) => `  ${e.line}: ${e.msg}`).join('\n'));
-    else log(t('script.syntaxOk').replace('{n}', String(lines.length)));
+    if (!errors.length) return lines;
+    log(t('script.syntaxErr').replace('{n}', String(errors.length)) + '\n' +
+      errors.map(e => '  ' + e.line + ': ' + e.msg).join('\n'));
+    const source = ta.value.split('\n');
+    const index = Math.max(0, Math.min(source.length - 1, errors[0].line - 1));
+    const offset = source.slice(0, index).reduce((n, line) => n + line.length + 1, 0);
+    ta.focus();
+    ta.setSelectionRange(offset, offset + source[index].length);
+    return null;
+  }
+
+  on(chkBtn, 'click', () => {
+    const lines = checkSyntax();
+    if (lines) log(t('script.syntaxOk').replace('{n}', String(lines.length)));
   });
 
   let stopped = false;
@@ -123,11 +141,8 @@ export function initScriptTab(root: HTMLElement, getApi: () => Dps150Api | null)
       log(t('script.apiNotReady'));
       return;
     }
-    const { lines, errors } = parseDsl(ta.value);
-    if (errors.length) {
-      log(`${t('script.syntaxErr').replace('{n}', String(errors.length))}:\n` + errors.map((e) => `  ${e.line}: ${e.msg}`).join('\n'));
-      return;
-    }
+    const lines = checkSyntax();
+    if (!lines) return;
     if (!lines.length) {
       log(t('script.emptyScript'));
       return;
@@ -172,31 +187,39 @@ export function initScriptTab(root: HTMLElement, getApi: () => Dps150Api | null)
     }
     activeTok = tok;
     stopped = false;
-    runBtn.disabled = true;
+    lock(true);
     stopBtn.disabled = false;
-    runId = `run${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const owner = library.current;
+
+    const records: string[] = [];
+    clearOutput();
     log(t('script.run.start').replace('{n}', String(lines.length)));
-    const r = await executeDsl(lines, api, log, () => stopped, data);
-    // persist this run's data-output records, tied to the owning script (if any)
-    if (currentScriptId && dataLines.length) {
-      const sid = currentScriptId;
-      const records: ScriptOutputRec[] = dataLines.map((ln, i) => ({
-        id: `${runId}:${i}`,
-        scriptId: sid,
-        ts: Date.now() + i,
-        kind: 'data',
-        text: ln,
-      }));
-      Promise.all(records.map((rec) => appendOutput(rec))).catch(() => undefined);
-    }
-    if (activeTok !== null) {
-      uiGate.endAuto(activeTok);
+    try {
+      const r = await executeDsl(lines, api, log, () => stopped, msg => {
+        records.push(msg);
+        data(msg);
+      });
+      log(r.ok ? t('script.run.done') : t('script.run.interrupted').replace('{e}', r.error ?? ''));
+      if (owner && records.length) {
+        const ts = Date.now();
+        const runId = 'run' + ts + '-' + Math.random().toString(36).slice(2);
+        try {
+          await appendOutputs(records.map((text, i) => ({
+            id: runId + ':' + i.toString().padStart(8, '0'), scriptId: owner.id, ts, kind: 'data', text,
+          })));
+          log(t('script.savedOutput').replace('{n}', String(records.length)));
+        } catch (e) {
+          log(t('script.saveFail').replace('{e}', String(e)));
+        }
+      }
+    } catch (e) {
+      log(t('script.run.interrupted').replace('{e}', String(e)));
+    } finally {
+      uiGate.endAuto(tok);
       activeTok = null;
+      lock(false);
+      stopBtn.disabled = true;
     }
-    runBtn.disabled = false;
-    stopBtn.disabled = true;
-    log(r.ok ? t('script.run.done') : t('script.run.interrupted').replace('{e}', r.error ?? ''));
-    if (currentScriptId && dataLines.length) log(`${t('script.savedOutput').replace('{n}', String(dataLines.length))}`);
   });
 
   on(stopBtn, 'click', () => {
@@ -204,92 +227,31 @@ export function initScriptTab(root: HTMLElement, getApi: () => Dps150Api | null)
     log(t('script.stopReq'));
   });
 
-  on(saveBtn, 'click', async () => {
-    if (currentScriptId) {
-      const ok = await confirmDialog({ title: t('script.save.title'), body: t('script.save.body').replace('{n}', currentScriptName ?? ''), okText: t('script.save.overwrite') });
-      if (ok) {
-        await saveScript({ id: currentScriptId, name: currentScriptName ?? t('script.unnamed'), code: ta.value, updatedAt: Date.now() });
-        await renderList();
-        log(t('script.savedDone').replace('{n}', currentScriptName ?? ''));
-        return;
-      }
-    }
-    const nm = prompt(t('script.namePrompt'))?.trim();
-    if (!nm) return;
-    currentScriptId = `sc${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-    currentScriptName = nm;
-    await saveScript({ id: currentScriptId, name: nm, code: ta.value, updatedAt: Date.now() });
-    await renderList();
-    log(t('script.savedDone').replace('{n}', nm));
-  });
   on(expBtn, 'click', () => download(`dps150-script-${Date.now()}.txt`, ta.value, 'text/plain'));
   on(exportData, 'click', () => {
     if (!dataLines.length) return;
-    const csv = '\ufeff' + dataLines.map((l) => l).join('\r\n');
+    const csv = '\ufeff' + dataLines.join('\r\n');
     download(`dps150-data-${Date.now()}.csv`, csv);
   });
-  on(clearData, 'click', () => {
-    dataLines = [];
-    dataOut.textContent = '';
-    exportData.disabled = true;
-  });
+  on(clearData, 'click', clearOutput);
   on(histBtn, 'click', async () => {
-    if (!currentScriptId) {
-      log(t('script.histNone'));
-      return;
+    const owner = library.current;
+    if (!owner) return log(t('script.histNone'));
+    try {
+      const rows = (await listOutputs(owner.id)).filter(o => o.kind === 'data');
+      if (!rows.length) return log(t('script.histNone'));
+      download('dps150-script-' + owner.name + '-history.csv', '\ufeff' + rows.map(o => o.text).join('\r\n'));
+      log(t('script.histExported').replace('{n}', String(rows.length)));
+    } catch {
+      log(t('script.storageError'));
     }
-    const outs = await listOutputs(currentScriptId);
-    if (!outs.length) {
-      log(t('script.histNone'));
-      return;
-    }
-    const rows = outs.filter((o) => o.kind === 'data');
-    const csv = '\ufeff' + rows.map((o) => o.text).join('\r\n');
-    download(`dps150-script-${currentScriptName ?? 'out'}-history.csv`, csv);
-    log(`${t('script.histExported').replace('{n}', String(rows.length))}`);
   });
   on(impBtn, 'click', () => {
     const input = h('input', { type: 'file', accept: '.txt,.dps', hidden: true }) as HTMLInputElement;
     input.onchange = async () => {
       const f = input.files?.[0];
-      if (f) ta.value = await f.text();
+      if (f) await library.open(await f.text(), f.name.replace(/\.(txt|dps)$/i, ''));
     };
     input.click();
   });
-
-  async function renderList(): Promise<void> {
-    listEl.textContent = '';
-    let scripts: ScriptMeta[] = [];
-    try {
-      scripts = await listScripts();
-    } catch {
-      /* ignore */
-    }
-    if (!scripts.length) {
-      listEl.append(h('div', { class: 'notice' }, t('script.empty')));
-      return;
-    }
-    for (const sc of scripts) {
-      const open = h('button', { style: 'margin-right:6px' }, sc.name);
-      const del = h('button', { class: 'danger' }, t('script.delBtn'));
-      on(open, 'click', () => {
-        ta.value = sc.code;
-        currentScriptId = sc.id;
-        currentScriptName = sc.name;
-        log(t('script.loaded').replace('{n}', sc.name));
-      });
-      on(del, 'click', async () => {
-        const ok = await confirmDialog({ title: t('script.del.title'), body: t('script.del.body').replace('{n}', sc.name), okText: t('script.del.ok'), danger: true });
-        if (!ok) return;
-        await deleteScript(sc.id);
-        if (currentScriptId === sc.id) {
-          currentScriptId = null;
-          currentScriptName = null;
-        }
-        await renderList();
-      });
-      listEl.append(h('div', { style: 'padding:2px 0;border-bottom:1px solid var(--border-soft)' }, open, del));
-    }
-  }
-  void renderList();
 }

@@ -1,5 +1,5 @@
-import { describe, expect, it } from 'vitest';
-import { nextStep, type RunParams } from './executor';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { nextStep, SequenceRunner, type RunParams, type SeqRow } from './executor';
 
 const AUTO: RunParams = { mode: 'auto', startIndex: 1, stopIndex: 3, loops: 2 };
 const MANUAL: RunParams = { mode: 'manual', startIndex: 2, stopIndex: 4, loops: 1 };
@@ -25,5 +25,57 @@ describe('nextStep', () => {
       loop: 0,
       done: true,
     });
+  });
+});
+
+describe('SequenceRunner', () => {
+  afterEach(() => vi.useRealTimers());
+
+  const rows: SeqRow[] = [
+    { voltage: 1, current: 0.05, delayMs: 200 },
+    { voltage: 2, current: 0.05, delayMs: 0 },
+  ];
+  const params: RunParams = { mode: 'manual', startIndex: 1, stopIndex: 2, loops: 1 };
+  const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+  it('preserves the remaining dwell time while paused', async () => {
+    vi.useFakeTimers();
+    const write = vi.fn(async (_row: SeqRow) => {});
+    const runner = new SequenceRunner(rows, params, { apply: write, sleep, getStrategy: () => 'stop' });
+
+    const run = runner.run();
+    await vi.advanceTimersByTimeAsync(50);
+    runner.togglePause();
+    expect(runner.getProgress()).toMatchObject({ paused: true, step: 1 });
+    await vi.advanceTimersByTimeAsync(500);
+    expect(write.mock.calls).toEqual([[rows[0]]]);
+
+    runner.togglePause();
+    await vi.advanceTimersByTimeAsync(100);
+    expect(write.mock.calls).toEqual([[rows[0]]]);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(write.mock.calls).toEqual([[rows[0]], [rows[1]]]);
+    expect(await run).toBe('completed');
+  });
+
+  it('pauses before writing an unhealthy row and can stop from that state', async () => {
+    vi.useFakeTimers();
+    const write = vi.fn(async (_row: SeqRow) => {});
+    const runner = new SequenceRunner(rows, params, {
+      apply: write,
+      sleep,
+      isDeviceOk: () => false,
+      getStrategy: () => 'pause',
+    });
+
+    const run = runner.run();
+    await vi.advanceTimersByTimeAsync(300);
+    expect(runner.getProgress()).toMatchObject({ running: true, paused: true, step: 0 });
+    expect(write).not.toHaveBeenCalled();
+
+    runner.requestStop();
+    await vi.advanceTimersByTimeAsync(50);
+    expect(await run).toBe('stopped');
+    expect(runner.getProgress()).toMatchObject({ running: false, paused: false, step: 0 });
   });
 });

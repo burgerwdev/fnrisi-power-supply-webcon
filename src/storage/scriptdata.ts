@@ -4,6 +4,7 @@
 // the owning script id, so a script's history can be viewed/exported.
 
 export interface ScriptMeta {
+  versions?: Pick<ScriptMeta, 'code' | 'updatedAt'>[];
   id: string;
   name: string;
   code: string;
@@ -49,33 +50,39 @@ export async function listScripts(): Promise<ScriptMeta[]> {
   });
 }
 
-export async function saveScript(meta: ScriptMeta): Promise<void> {
+export function saveScript(meta: ScriptMeta, previous?: ScriptMeta): Promise<boolean> {
+  return changeScript(meta.id, previous?.updatedAt, store => store.put(meta));
+}
+
+export function deleteScript(script: ScriptMeta): Promise<boolean> {
+  return changeScript(script.id, script.updatedAt, store => store.delete(script.id));
+}
+
+async function changeScript(id: string, expected: number | undefined, apply: (store: IDBObjectStore) => void): Promise<boolean> {
   const db = await openDb();
-  await new Promise<void>((resolve, reject) => {
+  return new Promise<boolean>((resolve, reject) => {
     const tx = db.transaction(STORE_SCRIPTS, 'readwrite');
-    tx.objectStore(STORE_SCRIPTS).put(meta);
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error);
+    const store = tx.objectStore(STORE_SCRIPTS);
+    const read = store.get(id);
+    let saved = false;
+    read.onsuccess = () => {
+      if (read.result?.updatedAt !== expected) return;
+      apply(store);
+      saved = true;
+    };
+    tx.oncomplete = () => resolve(saved);
+    tx.onabort = () => reject(tx.error);
   });
 }
 
-export async function deleteScript(id: string): Promise<void> {
-  const db = await openDb();
-  await new Promise<void>((resolve, reject) => {
-    const tx = db.transaction(STORE_SCRIPTS, 'readwrite');
-    tx.objectStore(STORE_SCRIPTS).delete(id);
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error);
-  });
-}
-
-export async function appendOutput(rec: ScriptOutputRec): Promise<void> {
+export async function appendOutputs(records: ScriptOutputRec[]): Promise<void> {
   const db = await openDb();
   await new Promise<void>((resolve, reject) => {
     const tx = db.transaction(STORE_OUTPUTS, 'readwrite');
-    tx.objectStore(STORE_OUTPUTS).put(rec);
+    const store = tx.objectStore(STORE_OUTPUTS);
+    for (const rec of records) store.put(rec);
     tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error);
   });
 }
 
@@ -105,6 +112,6 @@ export async function clearOutputs(scriptId?: string): Promise<void> {
       }
     };
     tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error);
   });
 }

@@ -11,7 +11,7 @@ const { chromium } = require('playwright');
   });
   page.on('pageerror', (e) => errors.push('pageerror: ' + e.message));
 
-  await page.goto('http://localhost:4173/', { waitUntil: 'networkidle' });
+  await page.goto(process.env.DPS150_PREVIEW_URL ?? 'http://localhost:4173/', { waitUntil: 'networkidle' });
 
   const title = await page.title();
   const meterCount = await page.locator('#meters .meter').count();
@@ -38,9 +38,17 @@ const { chromium } = require('playwright');
   const settingsHasRecipes = (await page.locator('#tab-settings', { hasText: '配置管理' }).count()) > 0;
   const sessionsText = await page.locator('#curve-area').textContent();
 
+  const chartWindow = page.locator('#rc-win');
+  await chartWindow.selectOption('10000');
+  await page.locator('#rc-canvas').dispatchEvent('wheel', { deltaY: 100 });
+  const zoomShown = (await chartWindow.locator('option:checked').textContent()) === '11.6 s';
+  await page.reload({ waitUntil: 'networkidle' });
+  const chartWindowPersisted = await chartWindow.inputValue() === '10000';
+
   const out = {
     tabVisibility: vis,
     recordMergedIntoMeter: recordVisible,
+    chartWindowPersisted, zoomShown,
     title,
     meterCount,
     chips: chips?.trim().slice(0, 80),
@@ -56,7 +64,7 @@ const { chromium } = require('playwright');
   await page.screenshot({ path: '/tmp/dps150-smoke.png', fullPage: false });
   await browser.close();
 
-  const failed = errors.length > 0 || meterCount < 6 || title.indexOf('DPS-150') < 0 || !recordVisible || !vis.scan;
+  const failed = errors.length > 0 || meterCount < 6 || title.indexOf('DPS-150') < 0 || !recordVisible || !zoomShown || !chartWindowPersisted || !vis.scan;
   process.exit(failed ? 1 : 0);
 })().catch((e) => {
   console.error('SMOKE_CRASH', e);

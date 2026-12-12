@@ -1,7 +1,7 @@
 {
   "name": "dps150-webconsole",
   "private": true,
-  "version": "1.0.1",
+  "version": "1.0.2",
   "type": "module",
   "license": "MIT",
   "description": "FNIRSI DPS-150 WebSerial web console (non-official, open source)",
@@ -11,7 +11,7 @@
     "preview": "vite preview",
     "test": "vitest run",
     "test:watch": "vitest",
-    "e2e": "vite build && npx vite preview --port 4173 --strictPort & sleep 3 && node e2e/smoke.cjs"
+    "e2e": "vite build && node e2e/run.cjs"
   },
   "devDependencies": {
     "@types/w3c-web-serial": "^1.0.8",

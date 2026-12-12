@@ -161,9 +161,7 @@ export class ViChart {
     const w = this.canvas.width / Math.max(1, window.devicePixelRatio || 1);
     const h = this.canvas.height / Math.max(1, window.devicePixelRatio || 1);
     const ctx = this.ctx;
-    const { padL, padR, padT, padB } = this;
-    const plotW = w - padL - padR;
-    const plotH = h - padT - padB;
+    const { padT } = this;
     ctx.clearRect(0, 0, w, h);
     if (w < 10 || h < 10) return;
     ctx.fillStyle = cssVar('--panel-2', '#0a0a0a');
@@ -172,7 +170,7 @@ export class ViChart {
       ctx.fillStyle = cssVar('--dim', '#2e7a2e');
       ctx.font = '12px sans-serif';
       ctx.textAlign = 'center';
-      ctx.fillText('—', padL + plotW / 2, padT + plotH / 2);
+      ctx.fillText('—', w / 2, h / 2);
       ctx.textAlign = 'left';
       return;
     }
@@ -205,6 +203,18 @@ export class ViChart {
       yLo = 0;
       yHi = yMax > 0 ? yMax * 1.1 : 1;
     }
+    ctx.font = '10px ui-monospace, monospace';
+    const yTicks = Array.from({ length: 5 }, (_, g) => {
+      const value = yHi - ((yHi - yLo) / 4) * g;
+      const y = useLog ? Math.pow(10, value) : value;
+      return curOnX ? fmtNum(y, 2) : fmtNum(y / div, 3);
+    });
+    const powerLabel = this.opts.showPower && pMax > 0 ? fmtNum(pMax, 2) + ' W' : '';
+    const tickWidth = Math.max(...yTicks.map(label => ctx.measureText(label).width));
+    this.padL = Math.max(58, 20 + Math.ceil(tickWidth) + 4);
+    this.padR = Math.max(56, Math.ceil(ctx.measureText(powerLabel).width) + 8);
+    const { padL } = this;
+    const [plotW, plotH] = this.plotSize(w, h);
     const X = (x: number) => padL + ((x - vMin) / (vMax - vMin)) * plotW;
     const Y = (y: number): number => {
       if (useLog) {
@@ -214,32 +224,27 @@ export class ViChart {
       const c = Math.max(0, Math.min(y, yHi));
       return padT + (1 - c / yHi) * plotH;
     };
-    const fmtY = (val: number) => (curOnX ? fmtNum(val, 2) : fmtNum(val / div, 3));
     const fmtX = (val: number) => (curOnX ? fmtNum(val / div, 3) : fmtNum(val, 2));
     // grid + y ticks
     ctx.strokeStyle = cssVar('--chart-grid', '#123f12');
     ctx.lineWidth = 1;
-    ctx.font = '10px ui-monospace, monospace';
     ctx.fillStyle = cssVar('--label', '#0c6');
     ctx.textAlign = 'right';
     for (let g = 0; g <= 4; g++) {
       const y = padT + (plotH / 4) * g;
       ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(padL + plotW, y); ctx.stroke();
-      const valA = useLog ? Math.pow(10, yHi - ((yHi - yLo) / 4) * g) : yHi - (yHi / 4) * g;
-      ctx.fillText(fmtY(valA), padL - 4, y + 3);
+      ctx.fillText(yTicks[g], padL - 4, y + 3);
     }
     // x ticks
     ctx.textAlign = 'center';
     for (let g = 0; g <= 4; g++) {
       const x = padL + (plotW / 4) * g;
       ctx.beginPath(); ctx.moveTo(x, padT); ctx.lineTo(x, padT + plotH); ctx.stroke();
-      ctx.fillText(fmtX(vMin + ((vMax - vMin) / 4) * g), x, h - 12);
+      ctx.fillText(fmtX(vMin + ((vMax - vMin) / 4) * g), x, h - 16);
     }
-    ctx.textAlign = 'left';
-    // x axis caption (below ticks), moved to avoid overlap
     ctx.fillStyle = cssVar('--sub', '#0a7a0a');
     const xCap = curOnX ? `I/${unit}` : 'V';
-    ctx.fillText(xCap, vMax > vMin ? X((vMin + vMax) / 2) + 8 : padL, h - 4);
+    ctx.fillText(xCap, padL + plotW / 2, h - 4);
     // y axis caption (rotated)
     ctx.fillStyle = cssVar('--label', '#0c6');
     ctx.save();
@@ -248,13 +253,18 @@ export class ViChart {
     const yCap = useLog ? (curOnX ? 'log10(V)' : `log10(I/${unit})`) : curOnX ? 'V' : `I/${unit}`;
     ctx.fillText(yCap, 0, 0);
     ctx.restore();
+    ctx.textAlign = 'left';
+    if (powerLabel) {
+      ctx.fillStyle = cssVar('--led-amber', '#e0a030');
+      ctx.fillText(powerLabel, padL + plotW + 4, padT + 8);
+    }
     // clip series/power/crosshair to the plot area (so zooming doesn't overflow)
     ctx.save();
     ctx.beginPath();
     ctx.rect(padL, padT, plotW, plotH);
     ctx.clip();
     // power overlay (right scale)
-    if (this.opts.showPower && pMax > 0) {
+    if (powerLabel) {
       ctx.strokeStyle = cssVar('--led-amber', '#e0a030');
       ctx.globalAlpha = 0.85;
       ctx.lineWidth = 1.2;
@@ -267,8 +277,6 @@ export class ViChart {
       }
       ctx.stroke();
       ctx.globalAlpha = 1;
-      ctx.fillStyle = cssVar('--led-amber', '#e0a030');
-      ctx.fillText(fmtNum(pMax, 2) + ' W', padL + plotW + 4, padT + 8);
     }
     // current series
     ctx.strokeStyle = cssVar('--led-cyan', '#35b6ff');
@@ -283,6 +291,7 @@ export class ViChart {
     }
     ctx.stroke();
     // hover crosshair + value
+    let tooltip: { cx: number; box: string } | undefined;
     if (this.hoverX !== null) {
       const hx = Math.min(Math.max(this.hoverX, padL), padL + plotW);
       const frac = (hx - padL) / plotW;
@@ -298,12 +307,14 @@ export class ViChart {
       ctx.lineWidth = 1;
       ctx.setLineDash([3, 3]);
       ctx.beginPath(); ctx.moveTo(cx, padT); ctx.lineTo(cx, padT + plotH); ctx.stroke();
-      ctx.setLineDash([]);
-      ctx.restore();
-      const curOnX = this.opts.kind === 'current';
       const box = curOnX
         ? `${fmtNum(pt.x / div, 3)} ${unit} · ${fmtNum(pt.y, 2)} V${this.opts.showPower ? ' · ' + fmtNum(pt.p, 3) + ' W' : ''}`
         : `${fmtNum(pt.x, 2)} V · ${fmtNum(pt.y / div, 3)} ${unit}${this.opts.showPower ? ' · ' + fmtNum(pt.p, 3) + ' W' : ''}`;
+      tooltip = { cx, box };
+    }
+    ctx.restore();
+    if (tooltip) {
+      const { cx, box } = tooltip;
       ctx.font = '11px ui-monospace, monospace';
       const bw = ctx.measureText(box).width + 12;
       const bh = 20;

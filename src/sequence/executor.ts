@@ -23,7 +23,7 @@ export interface RunParams {
 export interface Progress {
   running: boolean;
   paused: boolean;
-  step: number; // 1-based current row within full sequence window (0 when idle)
+  step: number; // 1-based row in the full input (0 before the first row or when idle)
   loop: number; // 1-based current loop
 }
 
@@ -50,6 +50,8 @@ export function nextStep(
 
 export type DeviceProblemStrategy = 'prompt' | 'pause' | 'stop';
 
+export type SequenceResult = 'completed' | 'stopped' | 'problem';
+
 export interface SequenceHooks {
   /** apply one row to the device (e.g. setVoltage + setCurrent) */
   apply(row: SeqRow): Promise<void>;
@@ -58,7 +60,6 @@ export interface SequenceHooks {
   /** called when device problem detected during run; returns whether to continue (for prompt) */
   onProblem?(problem: string): Promise<boolean>;
   onProgress?(p: Progress): void;
-  onFinished?(reason: 'completed' | 'stopped' | 'problem'): void;
   /** current device healthy? default true */
   isDeviceOk?(): boolean;
   getStrategy(): DeviceProblemStrategy;
@@ -88,76 +89,66 @@ export class SequenceRunner {
     this.emit();
   }
 
-  async run(): Promise<void> {
+  async run(): Promise<SequenceResult> {
     const { startIndex, stopIndex } = this.params;
     if (!this.rows.length || startIndex < 1 || stopIndex > this.rows.length || startIndex > stopIndex) {
-      this.hooks.onFinished?.('stopped');
-      return;
+      return 'stopped';
     }
     this.stopFlag = false;
     this.pauseFlag = false;
     this.progress = { running: true, paused: false, step: 0, loop: 0 };
     this.emit();
 
-    const n = stopIndex - startIndex + 1;
-    let step = 0;
-    let loop = 0;
     try {
       for (;;) {
-        if (this.stopFlag) {
-          this.hooks.onFinished?.('stopped');
-          return;
-        }
-        // device problem monitor (checked between steps, does not interrupt a delay)
+        if (this.stopFlag) return 'stopped';
         if (!(this.hooks.isDeviceOk?.() ?? true)) {
           const strategy = this.hooks.getStrategy();
-          if (strategy === 'stop') {
-            this.hooks.onFinished?.('problem');
-            return;
+          if (strategy === 'stop') return 'problem';
+          if (strategy === 'pause') {
+            this.pauseFlag = true;
+            this.emit();
           }
-          if (strategy === 'pause') this.pauseFlag = true;
           if (strategy === 'prompt' && this.hooks.onProblem) {
             const cont = await this.hooks.onProblem(t('seq.devProblem'));
-            if (!cont) {
-              this.hooks.onFinished?.('problem');
-              return;
-            }
+            if (this.stopFlag) return 'stopped';
+            if (!cont) return 'problem';
           }
         }
-        const next = nextStep(this.params, step, loop);
-        if (next.done) {
-          this.hooks.onFinished?.('completed');
-          return;
-        }
-        step = next.step;
-        loop = next.loop;
-        this.progress.step = step;
-        this.progress.loop = loop;
+
+        const next = nextStep(this.params, this.progress.step, this.progress.loop);
+        if (next.done) return 'completed';
+        if (this.pauseFlag && !(await this.wait(0))) return 'stopped';
+        this.progress.step = next.step;
+        this.progress.loop = next.loop;
         this.emit();
-        const row = this.rows[step - 1];
+        const row = this.rows[next.step - 1];
+        if (this.stopFlag) return 'stopped';
         await this.hooks.apply(row);
-        // pause gate
-        const delayUntil = Date.now() + row.delayMs;
-        while (Date.now() < delayUntil) {
-          if (this.stopFlag) {
-            this.hooks.onFinished?.('stopped');
-            return;
-          }
-          if (this.pauseFlag) {
-            await this.hooks.sleep(100);
-            continue; // re-check until unpaused
-          }
-          await this.hooks.sleep(Math.min(50, delayUntil - Date.now()));
-        }
-        void n;
+        if (!(await this.wait(row.delayMs))) return 'stopped';
       }
     } finally {
+      this.pauseFlag = false;
       this.progress = { running: false, paused: false, step: 0, loop: 0 };
       this.emit();
     }
   }
 
+  private async wait(remaining: number): Promise<boolean> {
+    while (!this.stopFlag && (this.pauseFlag || remaining > 0)) {
+      if (this.pauseFlag) {
+        await this.hooks.sleep(50);
+      } else {
+        const start = Date.now();
+        await this.hooks.sleep(Math.min(50, remaining));
+        remaining -= Date.now() - start;
+      }
+    }
+    return !this.stopFlag;
+  }
+
   private emit(): void {
-    this.hooks.onProgress?.({ ...this.progress });
+    this.progress.paused = this.progress.running && this.pauseFlag;
+    this.hooks.onProgress?.(this.getProgress());
   }
 }

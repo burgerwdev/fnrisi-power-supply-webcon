@@ -54,7 +54,7 @@ export function initRecordTab(root: HTMLElement, opts: RecordTabOptions): void {
       h('button', { id: 'rc-stop', disabled: true }, t('rec.stop')),
     ),
     h('div', { id: 'rc-chart', class: 'chart-wrap', style: 'position:relative;height:280px;border:1px solid var(--border);border-radius:4px' },
-      h('canvas', { id: 'rc-canvas', class: 'cc-canvas', style: 'width:100%;height:100%;display:block' })),
+      h('canvas', { id: 'rc-canvas', class: 'cc-canvas', style: 'width:100%;height:100%;display:block;touch-action:pan-y' })),
     h('div', { class: 'session-section', style: 'margin-top:10px' },
       h('div', { class: 'session-head' },
         h('span', { class: 'sh-title' }, t('rec.sessions')),
@@ -78,13 +78,29 @@ export function initRecordTab(root: HTMLElement, opts: RecordTabOptions): void {
   const $pager = q('#rc-pager', root);
   const $sessionCount = q('#rc-session-count', root);
   const canvas = q('#rc-canvas', root) as HTMLCanvasElement;
+  const $window = q('#rc-win', root) as HTMLSelectElement;
+  const prefs = loadChartPrefs();
+  if (Array.from($window.options).some((option) => Number(option.value) === prefs.windowMs)) {
+    $window.value = String(prefs.windowMs);
+  }
 
-  const chart = new TelemetryChart(canvas, [...CHART_SERIES_ORDER], { windowMs: 60_000 });
-  const unsubTelemetry = device.on('telemetry', (s) => chart.push(s));
-  const unsubState = device.on('state', (s) => chart.push(s));
+  let preset = Number($window.value);
+  const chart = new TelemetryChart(canvas, [...CHART_SERIES_ORDER], { windowMs: preset });
+  const zoomed = h('option', { disabled: true });
+  on(canvas, 'wheel', () => {
+    const ms = chart.windowMsValue;
+    if (ms === preset) {
+      zoomed.remove();
+      $window.value = String(preset);
+      return;
+    }
+    zoomed.textContent = (ms / 1000).toFixed(1) + ' s';
+    if (!zoomed.isConnected) $window.append(zoomed);
+    zoomed.selected = true;
+  });
+  device.on('telemetry', (s) => chart.push(s));
 
   // --- chart legend: each item is a visibility toggle button; primary-axis series selected independently; config persisted ---
-  const prefs = loadChartPrefs();
   if (Array.isArray(prefs.visible)) {
     for (const def of chart.defsList) chart.setVisible(def.id, prefs.visible.includes(def.id));
   }
@@ -95,7 +111,7 @@ export function initRecordTab(root: HTMLElement, opts: RecordTabOptions): void {
       visible: chart.defsList.filter((d) => chart.isVisible(d.id)).map((d) => d.id),
       primary: chart.primaryId,
       smooth: chart.isSmoothing(),
-      windowMs: chart.windowMsValue(),
+      windowMs: preset,
     });
   };
   const legend = h('div', { class: 'chart-legend' });
@@ -131,11 +147,7 @@ export function initRecordTab(root: HTMLElement, opts: RecordTabOptions): void {
     followBtn.classList.toggle('on', f);
   };
   chart.onFollowChange(paintFollow);
-  on(followBtn, 'click', () => {
-    const next = !chart.isFollowing();
-    chart.setFollow(next);
-    paintFollow(next);
-  });
+  on(followBtn, 'click', () => chart.setFollow(!chart.isFollowing()));
   paintFollow(chart.isFollowing());
   const bar = h('div', { class: 'chart-bar' },
     h('label', { class: 'ctl' }, h('span', {}, 'Y'), prim),
@@ -144,8 +156,11 @@ export function initRecordTab(root: HTMLElement, opts: RecordTabOptions): void {
     followBtn);
   q('#rc-chart', root).after(bar); // legend and controls below the curve
 
-  on(q('#rc-win', root) as HTMLSelectElement, 'change', (e) => {
-    chart.setWindow(Number((e.target as HTMLSelectElement).value));
+  on($window, 'change', () => {
+    preset = Number($window.value);
+    zoomed.remove();
+    chart.setWindow(preset);
+    savePrefs();
   });
   const $pause = q('#rc-pause', root) as HTMLButtonElement;
   on($pause, 'click', () => {
@@ -240,9 +255,6 @@ export function initRecordTab(root: HTMLElement, opts: RecordTabOptions): void {
 
   renderSessions();
   renderStatus();
-  // page-local cleanup on tab detach not needed (singleton page)
-  void unsubTelemetry;
-  void unsubState;
 }
 
 function csvOf(rows: (string | number | undefined)[][]): string {

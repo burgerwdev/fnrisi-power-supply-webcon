@@ -1,6 +1,7 @@
 // chart.ts value rounding: device float32 noise must not cause visible chart jitter.
-import { describe, expect, it } from 'vitest';
-import { chartRound, smoothData } from './chart';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { emptyDeviceState } from '../protocol/types';
+import { chartRound, smoothData, TelemetryChart } from './chart';
 
 describe('chartRound', () => {
   it('rounds voltage/current/power to the same precision as the setpoint', () => {
@@ -41,5 +42,163 @@ describe('smoothData (Gaussian smoothing)', () => {
 
   it('returns input when window < 2', () => {
     expect(smoothData([1, 2, 3], 1)).toEqual([1, 2, 3]);
+  });
+});
+
+describe('TelemetryChart time window', () => {
+  const baseTime = Date.UTC(2026, 0, 1);
+
+  afterEach(() => vi.unstubAllGlobals());
+
+  function mountChart(series = ['vout']) {
+    const labels: { left: number; right: number }[] = [];
+    const ctx = {
+      textAlign: 'left',
+      setTransform: vi.fn(), clearRect: vi.fn(), fillRect: vi.fn(),
+      fillText: vi.fn((text: string, x: number) => {
+        if (!/^\d\d:\d\d:\d\d$/.test(text)) return;
+        const width = ctx.measureText().width;
+        const left = ctx.textAlign === 'left' ? x : ctx.textAlign === 'center' ? x - width / 2 : x - width;
+        labels.push({ left, right: left + width });
+      }),
+      beginPath: vi.fn(), moveTo: vi.fn(), lineTo: vi.fn(), stroke: vi.fn(),
+      save: vi.fn(), restore: vi.fn(), translate: vi.fn(), rotate: vi.fn(),
+      measureText: () => ({ width: 50 }), setLineDash: vi.fn(), strokeRect: vi.fn(),
+    };
+    const canvas = Object.assign(new EventTarget(), {
+      getContext: () => ctx,
+      getBoundingClientRect: () => ({ width: 484, height: 250, left: 0 }),
+    });
+    vi.stubGlobal('window', new EventTarget());
+    vi.stubGlobal('document', { documentElement: {} });
+    vi.stubGlobal('getComputedStyle', () => ({ getPropertyValue: () => '' }));
+    vi.stubGlobal('requestAnimationFrame', () => 1);
+    vi.stubGlobal('cancelAnimationFrame', () => {});
+    const chart = new TelemetryChart(canvas as unknown as HTMLCanvasElement, series, { windowMs: 10_000 });
+    const push = (offset: number, value = offset / 1000) => chart.push({
+      ...emptyDeviceState(), connected: true, telemetry: { ts: baseTime + offset, outputVoltage: value },
+    });
+    const pointer = (type: string, x: number) => canvas.dispatchEvent(Object.assign(new Event(type), {
+      clientX: x, pointerId: 1, button: 0, isPrimary: true,
+    }));
+    return { chart, ctx, pointer, push, labels };
+  }
+
+  it('plots the sample at its position in the selected time window', () => {
+    const { chart, ctx, push } = mountChart();
+    push(0);
+    push(2000);
+    chart.setWindow(10_000);
+    expect(ctx.moveTo).toHaveBeenCalledWith(386, expect.any(Number));
+    expect(ctx.lineTo).toHaveBeenCalledWith(466, expect.any(Number));
+  });
+
+  it('interpolates the left edge without adding a reading to hover or CSV', () => {
+    const { chart, ctx, push, pointer } = mountChart();
+    for (const offset of [0, 600, 1200, 1800, 2400, 3000]) push(offset);
+    chart.setWindow(2000);
+    // The window starts at 1000 ms, where the ramp crosses 1 V.
+    expect(ctx.moveTo).toHaveBeenLastCalledWith(66, expect.closeTo(222 - 202 / 3.3));
+    pointer('pointermove', 66);
+    expect(ctx.fillText).toHaveBeenLastCalledWith('vout: 1.20V', expect.any(Number), expect.any(Number));
+    expect(chart.exportCsv().trim().split('\r\n')).toHaveLength(5);
+  });
+
+  it('draws both edges when panned but shows the last measured value in the legend', () => {
+    const { chart, ctx, push, pointer } = mountChart();
+    for (const offset of [0, 1000, 2000, 3000]) push(offset);
+    chart.setWindow(2000);
+    pointer('pointerdown', 100);
+    pointer('pointermove', 200);
+    pointer('pointerleave', 200);
+    // Panned window spans 500 to 2500 ms.
+    expect(ctx.moveTo).toHaveBeenLastCalledWith(66, expect.closeTo(222 - 202 * 0.5 / 2.75));
+    expect(ctx.lineTo).toHaveBeenLastCalledWith(466, expect.closeTo(222 - 202 * 2.5 / 2.75));
+    expect(ctx.fillText).toHaveBeenCalledWith('vout: 2.00V', expect.any(Number), expect.any(Number));
+  });
+
+  it('does not smooth a missing series into the left boundary', () => {
+    const { chart, ctx, push } = mountChart(['vout', 'iout']);
+    chart.setVisible('iout', false);
+    chart.push({ ...emptyDeviceState(), connected: true, telemetry: { ts: baseTime + 600, outputCurrent: 1 } });
+    for (const offset of [1200, 1800, 2400, 3000]) push(offset);
+    chart.setWindow(2000);
+    chart.setSmooth(true);
+    expect(ctx.moveTo).toHaveBeenLastCalledWith(106, expect.any(Number));
+  });
+
+  it('does not draw a line across a whole window with no samples', () => {
+    const { chart, ctx, push, pointer } = mountChart();
+    ctx.lineTo.mockClear();
+    chart.setWindow(2000);
+    const emptyGrid = ctx.lineTo.mock.calls.slice();
+    push(0);
+    push(10000);
+    pointer('pointerdown', 100);
+    ctx.lineTo.mockClear();
+    pointer('pointermove', 700);
+    expect(chart.exportCsv().trim()).toBe('time,vout');
+    expect(ctx.lineTo.mock.calls).toEqual(emptyGrid);
+  });
+
+  it('keeps the time labels inside the canvas', () => {
+    const { chart, labels, push } = mountChart();
+    push(0);
+    push(2000);
+    chart.setWindow(2000);
+    expect(labels).toHaveLength(3);
+    for (const { left, right } of labels) {
+      expect(left).toBeGreaterThanOrEqual(0);
+      expect(right).toBeLessThanOrEqual(484);
+    }
+  });
+
+  it('keeps the visible time window when dragging a shorter history', () => {
+    const { chart, ctx, pointer, push } = mountChart();
+    push(0);
+    push(2000);
+    chart.setWindow(10_000);
+    ctx.moveTo.mockClear();
+    pointer('pointerdown', 200);
+    pointer('pointermove', 240);
+    expect(ctx.moveTo).toHaveBeenCalledWith(386, expect.any(Number));
+    expect(chart.exportCsv()).toContain(new Date(baseTime).toISOString());
+  });
+
+  it('pans history by the pointer displacement and stops when the pointer is cancelled', () => {
+    const { chart, pointer, push } = mountChart();
+    for (const offset of [0, 4000, 8000, 12000, 16000]) push(offset);
+    const earliest = () => chart.exportCsv().split('\r\n')[1];
+    const follow = vi.fn();
+    chart.onFollowChange(follow);
+    pointer('pointerdown', 200);
+    pointer('pointermove', 280);
+    expect(earliest()).toBe(`${new Date(baseTime + 4000).toISOString()},4`);
+    pointer('pointermove', 200);
+    expect(earliest()).toBe(`${new Date(baseTime + 8000).toISOString()},8`);
+    pointer('pointercancel', 200);
+    pointer('pointermove', 280);
+    expect(earliest()).toBe(`${new Date(baseTime + 8000).toISOString()},8`);
+    expect(follow.mock.calls).toEqual([[false]]);
+  });
+
+  it('exports every point in a dense window, including the newest point', () => {
+    const { chart, push } = mountChart();
+    for (let i = 0; i < 2402; i++) push(i, i);
+    const rows = chart.exportCsv().trim().split('\r\n');
+    expect(rows).toHaveLength(2403);
+    expect(rows.at(-1)).toBe(`${new Date(baseTime + 2401).toISOString()},2401`);
+  });
+
+  it('ignores state changes without readings and resumes follow after clearing history', () => {
+    const { chart, push } = mountChart();
+    chart.push({ ...emptyDeviceState(), connected: true });
+    expect(chart.exportCsv().trim()).toBe('time,vout');
+    push(0);
+    chart.setFollow(false);
+    chart.clear();
+    push(20000);
+    expect(chart.isFollowing()).toBe(true);
+    expect(chart.exportCsv()).toContain(`${new Date(baseTime + 20000).toISOString()},20`);
   });
 });
